@@ -1,3 +1,4 @@
+use anyhow::Context;
 use dns_parser::Packet as mDNSPacket;
 use pnet::datalink::{DataLinkReceiver, DataLinkSender};
 use pnet::{
@@ -57,7 +58,9 @@ fn extract_dns_payload(packet: &[u8]) -> Option<DnsPayload<'_>> {
             }
             let udp_hdr = udp.packet().len() - udp.payload().len();
             let offset = eth_hdr + ipv4_hdr + udp_hdr;
-            Some(DnsPayload::V4(&packet[offset..offset + udp.payload().len()]))
+            Some(DnsPayload::V4(
+                &packet[offset..offset + udp.payload().len()],
+            ))
         }
         EtherTypes::Ipv6 => {
             let ipv6 = Ipv6Packet::new(eth.payload())?;
@@ -71,7 +74,9 @@ fn extract_dns_payload(packet: &[u8]) -> Option<DnsPayload<'_>> {
             }
             let udp_hdr = udp.packet().len() - udp.payload().len();
             let offset = eth_hdr + ipv6_hdr + udp_hdr;
-            Some(DnsPayload::V6(&packet[offset..offset + udp.payload().len()]))
+            Some(DnsPayload::V6(
+                &packet[offset..offset + udp.payload().len()],
+            ))
         }
         _ => None,
     }
@@ -203,11 +208,8 @@ impl mDNSSender {
         let result = if let Some((is_v4, ip_packet)) = extract_ip_packet(packet) {
             if is_v4 {
                 let dest: socket2::SockAddr =
-                    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 251), 5353))
-                        .into();
-                self.raw4.send_to(ip_packet, &dest)
-                    .map(|_| ())
-                    .map_err(io::Error::from)
+                    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 251), 5353)).into();
+                self.raw4.send_to(ip_packet, &dest).map(|_| ())
             } else {
                 let dest: socket2::SockAddr = SocketAddr::V6(SocketAddrV6::new(
                     Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb),
@@ -219,7 +221,9 @@ impl mDNSSender {
                 match self.raw6.send_to(ip_packet, &dest) {
                     Ok(_) => Ok(()),
                     Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => {
-                        if let Some(fragments) = fragment_ipv6(ip_packet, FALLBACK_IPV6_FRAG_PAYLOAD) {
+                        if let Some(fragments) =
+                            fragment_ipv6(ip_packet, FALLBACK_IPV6_FRAG_PAYLOAD)
+                        {
                             warn!(
                                 original_size = ip_packet.len(),
                                 max_fragment_payload = FALLBACK_IPV6_FRAG_PAYLOAD,
@@ -229,16 +233,16 @@ impl mDNSSender {
                             let mut result = Ok(());
                             for frag in &fragments {
                                 if let Err(e) = self.raw6.send_to(frag, &dest) {
-                                    result = Err(io::Error::from(e));
+                                    result = Err(e);
                                     break;
                                 }
                             }
                             result
                         } else {
-                            Err(io::Error::from(e))
+                            Err(e)
                         }
                     }
-                    Err(e) => Err(io::Error::from(e)),
+                    Err(e) => Err(e),
                 }
             }
         } else {
@@ -252,12 +256,15 @@ pub fn pair(
     interface: &NetworkInterface,
     channel_tx: UnboundedSender<Vec<u8>>,
     filter_domains: Vec<String>,
-) -> (mDNSSender, mDNSListener) {
+) -> anyhow::Result<(mDNSSender, mDNSListener)> {
     // Create a channel to receive on
     let (tx, rx) = match datalink::channel(interface, Default::default()) {
         Ok(Ethernet(tx, rx)) => (tx, rx),
-        Ok(_) => panic!("unhandled channel type"),
-        Err(e) => panic!("unable to create channel: {}", e),
+        Ok(_) => anyhow::bail!("unhandled datalink channel type on {}", interface.name),
+        Err(e) => anyhow::bail!(
+            "cannot capture on {} (needs CAP_NET_RAW): {e}",
+            interface.name
+        ),
     };
 
     let iface_ip = interface
@@ -277,20 +284,20 @@ pub fn pair(
         socket2::Type::RAW,
         Some(socket2::Protocol::from(libc::IPPROTO_RAW)),
     )
-    .expect("raw4 socket (needs CAP_NET_RAW)");
+    .context("raw IPv4 socket (needs CAP_NET_RAW)")?;
     raw4.set_multicast_if_v4(&iface_ip)
-        .expect("set_multicast_if_v4");
+        .context("set_multicast_if_v4")?;
     raw4.set_multicast_loop_v4(true)
-        .expect("set_multicast_loop_v4");
+        .context("set_multicast_loop_v4")?;
     raw4.set_multicast_ttl_v4(1)
-        .expect("set_multicast_ttl_v4");
+        .context("set_multicast_ttl_v4")?;
 
     let raw6 = socket2::Socket::new(
         socket2::Domain::IPV6,
         socket2::Type::RAW,
         Some(socket2::Protocol::from(libc::IPPROTO_UDP)),
     )
-    .expect("raw6 socket (needs CAP_NET_RAW)");
+    .context("raw IPv6 socket (needs CAP_NET_RAW)")?;
     unsafe {
         let optval: libc::c_int = 1;
         let ret = libc::setsockopt(
@@ -300,19 +307,21 @@ pub fn pair(
             &optval as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
-        assert!(ret == 0, "failed to set IPV6_HDRINCL");
+        if ret != 0 {
+            return Err(io::Error::last_os_error()).context("set IPV6_HDRINCL");
+        }
     }
     raw6.set_multicast_if_v6(interface.index)
-        .expect("set_multicast_if_v6");
+        .context("set_multicast_if_v6")?;
     raw6.set_multicast_loop_v6(true)
-        .expect("set_multicast_loop_v6");
+        .context("set_multicast_loop_v6")?;
     raw6.set_multicast_hops_v6(1)
-        .expect("set_multicast_hops_v6");
+        .context("set_multicast_hops_v6")?;
 
     let recently_sent: RecentPackets = Arc::new(Mutex::new(VecDeque::new()));
     let tracked_hostnames: TrackedHostnames = Arc::new(Mutex::new(HashSet::new()));
 
-    (
+    Ok((
         mDNSSender {
             _eth_tx: tx,
             raw4,
@@ -328,12 +337,12 @@ pub fn pair(
             recently_sent,
             tracked_hostnames,
         },
-    )
+    ))
 }
 
 /// get multicast dns packet
 fn mdns_packet<'a>(ethernet: &EthernetPacket, buf: &'a mut Vec<u8>) -> Option<mDNSPacket<'a>> {
-    fn ipv4_packet(payload: &[u8]) -> Option<Ipv4Packet> {
+    fn ipv4_packet(payload: &[u8]) -> Option<Ipv4Packet<'_>> {
         let packet = Ipv4Packet::new(payload)?;
         if !packet.get_destination().is_multicast()
             || !matches!(packet.get_next_level_protocol(), IpNextHeaderProtocols::Udp)
@@ -343,7 +352,7 @@ fn mdns_packet<'a>(ethernet: &EthernetPacket, buf: &'a mut Vec<u8>) -> Option<mD
         Some(packet)
     }
 
-    fn ipv6_packet(payload: &[u8]) -> Option<Ipv6Packet> {
+    fn ipv6_packet(payload: &[u8]) -> Option<Ipv6Packet<'_>> {
         let packet = Ipv6Packet::new(payload)?;
         if !packet.get_destination().is_multicast()
             || !matches!(packet.get_next_header(), IpNextHeaderProtocols::Udp)
@@ -353,7 +362,7 @@ fn mdns_packet<'a>(ethernet: &EthernetPacket, buf: &'a mut Vec<u8>) -> Option<mD
         Some(packet)
     }
 
-    fn udp_packet(payload: &[u8]) -> Option<UdpPacket> {
+    fn udp_packet(payload: &[u8]) -> Option<UdpPacket<'_>> {
         UdpPacket::new(payload)
     }
 
@@ -415,11 +424,7 @@ pub fn describe_raw(raw: &[u8]) -> Option<String> {
 
 // Extract SRV target hostnames from all sections of an mDNS packet.
 fn extract_srv_targets(packet: &mDNSPacket, hostnames: &mut HashSet<String>) {
-    for record in packet
-        .answers
-        .iter()
-        .chain(packet.additional.iter())
-    {
+    for record in packet.answers.iter().chain(packet.additional.iter()) {
         if let dns_parser::RData::SRV(ref srv) = record.data {
             let target = srv.target.to_string();
             if hostnames.insert(target.clone()) {
@@ -435,14 +440,8 @@ fn matches_tracked_hostname(packet: &mDNSPacket, hostnames: &HashSet<String>) ->
         return false;
     }
     let check = |name: &str| hostnames.contains(name);
-    packet
-        .questions
-        .iter()
-        .any(|q| check(&q.qname.to_string()))
-        || packet
-            .answers
-            .iter()
-            .any(|a| check(&a.name.to_string()))
+    packet.questions.iter().any(|q| check(&q.qname.to_string()))
+        || packet.answers.iter().any(|a| check(&a.name.to_string()))
 }
 
 // Fragment an IPv6 packet using the given max fragment payload size.
@@ -501,7 +500,9 @@ fn fragment_ipv6(ip_packet: &[u8], max_frag_payload: usize) -> Option<Vec<Vec<u8
 
 fn filter_packet(packet: &mDNSPacket, domains: &[String]) -> bool {
     let matches_domain = |name: &str| {
-        domains.iter().any(|d| name == d || name.ends_with(&format!(".{}", d)))
+        domains
+            .iter()
+            .any(|d| name == d || name.ends_with(&format!(".{}", d)))
     };
 
     let question_matched = packet

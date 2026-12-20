@@ -2,7 +2,7 @@ pub mod config;
 pub mod mdns;
 pub mod tunnel;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use async_channel::Receiver;
 use clap::Parser;
 use pnet::datalink::{self, NetworkInterface};
@@ -16,52 +16,75 @@ use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use tracing::{info, warn, Level};
 use tunnel::TunnelPeer;
 
-use crate::config::get_filter_domains;
+use crate::config::{default_services, normalize_service};
 
+/// Forward selected mDNS services between two networks over a TCP connection.
+///
+/// One side runs `server`, the other `client`; once connected, both forward
+/// queries and answers in both directions.
 #[derive(Parser)]
+#[clap(version)]
 enum Args {
-    Server {
-        #[clap(short, long)]
-        addr: String,
-        #[clap(short, long)]
-        interface: String,
-        #[clap(short, long)]
-        verbose: bool,
-    },
-    Client {
-        #[clap(short, long)]
-        addr: String,
-        #[clap(short, long)]
-        interface: String,
-        #[clap(short, long)]
-        verbose: bool,
-    },
+    /// Listen for the peer on ADDR (e.g. 0.0.0.0:5354)
+    Server(Opts),
+    /// Connect to the peer at ADDR, reconnecting if the connection drops
+    Client(Opts),
+}
+
+#[derive(clap::Args)]
+struct Opts {
+    /// Address to listen on (server) or connect to (client), as host:port
+    #[clap(short, long)]
+    addr: String,
+    /// Network interface to capture and send mDNS on, e.g. eth0
+    #[clap(short, long)]
+    interface: String,
+    /// Service to forward, e.g. _matter._tcp.local; repeat for more.
+    /// Defaults to the services Matter and Thread use.
+    #[clap(short, long = "service", value_name = "SERVICE")]
+    services: Vec<String>,
+    /// Log every mDNS packet seen on the interface
+    #[clap(short, long)]
+    verbose: bool,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let (is_client, addr, iface_name, verbose) = match args {
-        Args::Server { addr, interface, verbose } => (false, addr, interface, verbose),
-        Args::Client { addr, interface, verbose } => (true, addr, interface, verbose),
+    let (is_client, opts) = match args {
+        Args::Server(opts) => (false, opts),
+        Args::Client(opts) => (true, opts),
     };
+    let Opts {
+        addr,
+        interface: iface_name,
+        services,
+        verbose,
+    } = opts;
 
     let max_level = if verbose { Level::DEBUG } else { Level::INFO };
     tracing_subscriber::fmt().with_max_level(max_level).init();
-    info!(?is_client, ?addr, ?iface_name);
+    let services = if services.is_empty() {
+        default_services()
+    } else {
+        services.iter().map(|s| normalize_service(s)).collect()
+    };
+    info!(?is_client, ?addr, ?iface_name, ?services);
 
-    let interface_names_match = |iface: &NetworkInterface| iface.name == iface_name;
-
-    // Find the network interface with the provided name
     let interfaces = datalink::interfaces();
-    let interface = interfaces
-        .into_iter()
-        .filter(interface_names_match)
-        .next()
-        .unwrap_or_else(|| panic!("No such network interface: {}", iface_name));
+    let interface: NetworkInterface = match interfaces.iter().find(|i| i.name == iface_name) {
+        Some(iface) => iface.clone(),
+        None => {
+            let names: Vec<&str> = interfaces.iter().map(|i| i.name.as_str()).collect();
+            bail!(
+                "no network interface named {iface_name:?}; available: {}",
+                names.join(", ")
+            );
+        }
+    };
 
     let (channel_tx, channel_rx) = mpsc::unbounded_channel();
-    let (mdns_sender, mut mdns_listener) = mdns::pair(&interface, channel_tx, get_filter_domains());
+    let (mdns_sender, mut mdns_listener) = mdns::pair(&interface, channel_tx, services)?;
 
     let mdns_sender = Arc::new(Mutex::new(mdns_sender));
     let channel_rx = forward(channel_rx);
