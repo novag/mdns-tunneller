@@ -1,0 +1,25 @@
+configuration:
+  mode:
+    name: Mode
+    description: >-
+      server waits for the other side to connect; client connects to it.
+      Run one side as server and the other as client.
+  address:
+    name: Address
+    description: >-
+      server: the address and port to listen on, e.g. 0.0.0.0:5354.
+      client: the server's address and port, e.g. 192.168.20.2:5354.
+  interface:
+    name: Interface
+    description: >-
+      The network interface to capture and send mDNS on. Leave empty to use
+      the one with the default route (end0 on a Raspberry Pi, for example).
+  services:
+    name: Services
+    description: >-
+      The mDNS services to forward, e.g. _matter._tcp. The defaults cover
+      Matter (_matter._tcp, _matterc._udp) and Thread border routers
+      (_meshcop._udp).
+  verbose:
+    name: Verbose logging
+    description: Log every mDNS packet seen on the interface, not only the forwarded ones.

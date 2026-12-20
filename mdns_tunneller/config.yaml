@@ -1,0 +1,38 @@
+name: "mDNS Tunneller"
+description: "Forward Matter and Thread mDNS between two networks over a VPN, so Home Assistant finds devices at another site"
+version: "1.0.0"
+slug: mdns_tunneller
+url: "https://github.com/novag/mdns-tunneller"
+
+arch:
+  - aarch64
+  - amd64
+
+# Host network: the app captures mDNS on the host's LAN interface and sends
+# the peer's packets there, where Matter Server and OTBR see them.
+host_network: true
+startup: services
+
+# Capture mDNS frames (packet socket) and resend them with their original
+# source address (raw IP sockets).
+privileged:
+  - NET_ADMIN
+  - NET_RAW
+
+options:
+  mode: server
+  address: "0.0.0.0:5354"
+  interface: ""
+  services:
+    - _matter._tcp
+    - _matterc._udp
+    - _meshcop._udp
+  verbose: false
+
+schema:
+  mode: list(server|client)
+  address: match(^\S+:[0-9]{1,5}$)
+  interface: str?
+  services:
+    - match(^_[A-Za-z0-9-]+\._(tcp|udp)(\.local\.?)?$)
+  verbose: bool
